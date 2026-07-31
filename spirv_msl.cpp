@@ -16814,7 +16814,8 @@ bool CompilerMSL::is_direct_input_builtin(BuiltIn bi_type)
 			return false;
 		/* fallthrough */
 	case BuiltInSubgroupLocalInvocationId:
-		return !msl_options.emulate_subgroups;
+		return !msl_options.emulate_subgroups &&
+		       (get_execution_model() != ExecutionModelVertex || msl_options.vertex_for_tessellation);
 	case BuiltInDrawIndex:
 		// Emulated
 		return false;
@@ -18052,11 +18053,13 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 				});
 				break;
 			case BuiltInSubgroupLocalInvocationId:
-				if (!msl_options.emulate_subgroups)
+				if (!msl_options.emulate_subgroups &&
+				    (get_execution_model() != ExecutionModelVertex || msl_options.vertex_for_tessellation))
 					break;
-				// For subgroup emulation, assume subgroups of size 1.
-				entry_func.fixup_hooks_in.push_back(
-				    [=]() { statement(builtin_type_decl(bi_type), " ", to_expression(var_id), " = 0;"); });
+				entry_func.fixup_hooks_in.push_back([=]() {
+					statement(builtin_type_decl(bi_type), " ", to_expression(var_id), " = ",
+					          msl_options.emulate_subgroups ? "0" : "simd_prefix_exclusive_sum(1u)", ";");
+				});
 				break;
 			case BuiltInSubgroupSize:
 				if (msl_options.emulate_subgroups)
@@ -18071,6 +18074,10 @@ void CompilerMSL::fix_up_shader_inputs_outputs()
 						statement(builtin_type_decl(bi_type), " ", to_expression(var_id), " = ",
 						          msl_options.fixed_subgroup_size, ";");
 					});
+				}
+				else if (get_execution_model() == ExecutionModelVertex && !msl_options.vertex_for_tessellation)
+				{
+					SPIRV_CROSS_THROW("SubgroupSize in vertex functions requires a fixed subgroup size.");
 				}
 				break;
 			case BuiltInSubgroupEqMask:
