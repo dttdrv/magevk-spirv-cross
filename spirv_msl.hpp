@@ -461,6 +461,12 @@ public:
 		// to the Metal [[thread_execution_width]] builtin.
 		uint32_t fixed_subgroup_size = 0;
 
+		// Metal has no 64-bit atomic types. When enabled, 64-bit atomic operations
+		// on non-image objects are emulated as plain non-atomic read-modify-write
+		// sequences instead of throwing. This is racy under contention, but is
+		// sufficient for counters and telemetry-style usage.
+		bool emulate_int64_atomics = false;
+
 		enum class IndexType
 		{
 			None = 0,
@@ -1212,6 +1218,8 @@ protected:
 	void emit_atomic_func_op(uint32_t result_type, uint32_t result_id, const char *op, Op opcode,
 	                         uint32_t mem_order_1, uint32_t mem_order_2, bool has_mem_order_2, uint32_t op0, uint32_t op1 = 0,
 	                         bool op1_is_pointer = false, bool op1_is_literal = false, uint32_t op2 = 0);
+	void emit_emulated_int64_atomic(uint32_t result_type, uint32_t result_id, Op opcode, uint32_t obj,
+	                                uint32_t op1, bool op1_is_literal, uint32_t op2);
 	const char *get_memory_order(uint32_t spv_mem_sem);
 	void add_pragma_line(const std::string &line, bool recompile_on_unique);
 	void add_typedef_line(const std::string &line);

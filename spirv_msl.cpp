@@ -1855,6 +1855,9 @@ string CompilerMSL::compile()
 	options.version = 450;
 	backend.null_pointer_literal = "nullptr";
 	backend.float_literal_suffix = false;
+	// MAGE: fp64 is demoted to fp32 in MSL output (Metal has no double),
+	// so double literals must not carry the lf suffix.
+	backend.double_literal_suffix = false;
 	backend.uint32_t_literal_suffix = true;
 	backend.int16_t_literal_suffix = "";
 	backend.uint16_t_literal_suffix = "";
@@ -10605,6 +10608,11 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 
 	switch (opcode)
 	{
+	case OpReadClockKHR:
+		// Metal has no shader clock. Used by games for profiling only; emit a constant.
+		emit_op(ops[0], ops[1], "0", false);
+		break;
+
 	case OpLoad:
 	{
 		uint32_t id = ops[1];
@@ -13235,7 +13243,15 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 		use_native_image_atomic = false;
 
 	if (type.width == 64)
-		SPIRV_CROSS_THROW("MSL currently does not support 64-bit atomics.");
+	{
+		if (!msl_options.emulate_int64_atomics)
+			SPIRV_CROSS_THROW("MSL currently does not support 64-bit atomics.");
+		if (ptr_type.storage == StorageClassImage)
+			SPIRV_CROSS_THROW("MSL does not support emulating 64-bit image atomics.");
+		emit_emulated_int64_atomic(result_type, result_id, opcode, obj, op1, op1_is_literal, op2);
+		flush_all_atomic_capable_variables();
+		return;
+	}
 
 	auto remapped_type = type;
 	remapped_type.basetype = expected_type;
@@ -13359,31 +13375,57 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	else
 	{
 		exp += string(op) + "_explicit(";
-		exp += "(";
+		string addr_cast = "(";
 		// Emulate texture2D atomic operations
 		if (ptr_type.storage == StorageClassImage)
 		{
 			auto &flags = ir.get_decoration_bitset(var->self);
 			if (decoration_flags_signal_volatile(flags))
-				exp += "volatile ";
-			exp += "device";
+				addr_cast += "volatile ";
+			addr_cast += "device";
 		}
 		else if (var && ptr_type.storage != StorageClassPhysicalStorageBuffer)
 		{
-			exp += get_variable_address_space(*var);
+			addr_cast += get_variable_address_space(*var);
 		}
 		else
 		{
 			// Fallback scenario, could happen for raw pointers.
-			exp += ptr_type.storage == StorageClassWorkgroup ? "threadgroup" : "device";
+			addr_cast += ptr_type.storage == StorageClassWorkgroup ? "threadgroup" : "device";
 		}
 
-		exp += " atomic_";
+		addr_cast += " atomic_";
 		// For signed and unsigned min/max, we can signal this through the pointer type.
 		// There is no other way, since C++ does not have explicit signage for atomics.
-		exp += type_to_glsl(remapped_type);
-		exp += "*)";
-		exp += to_enclosed_pointer_expression(obj);
+		addr_cast += type_to_glsl(remapped_type);
+		addr_cast += "*)";
+		string ptr_exp = to_enclosed_pointer_expression(obj);
+		// MSL forbids taking the address of a vector element (&vec.x).
+		// Rewrite &vec.<comp> as ((T*)&vec) + comp, which points at the same scalar.
+		// Mage: needed for RT/compute shaders doing atomics on vector components.
+		if (ptr_exp.size() >= 3 && ptr_exp.front() == '&' && ptr_exp[ptr_exp.size() - 2] == '.')
+		{
+			char swizzle = ptr_exp.back();
+			if (swizzle >= 'w' && swizzle <= 'z' && ptr_exp.size() > 3)
+			{
+				exp += "(";
+				exp += addr_cast;
+				exp += "&";
+				exp += ptr_exp.substr(1, ptr_exp.size() - 3);
+				exp += ") + ";
+				exp += '0' + (swizzle == 'w' ? 3 : swizzle - 'x');
+			}
+			else
+			{
+				exp += addr_cast;
+				exp += ptr_exp;
+			}
+		}
+		else
+		{
+			exp += addr_cast;
+			exp += ptr_exp;
+		}
 	}
 
 	if (is_atomic_compare_exchange_strong)
@@ -13492,6 +13534,73 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	}
 
 	flush_all_atomic_capable_variables();
+}
+
+// Emulates a 64-bit atomic operation as a plain non-atomic read-modify-write
+// sequence. Metal has no 64-bit atomic types; this is racy under contention,
+// but is sufficient for counters and telemetry-style usage.
+void CompilerMSL::emit_emulated_int64_atomic(uint32_t result_type, uint32_t result_id, Op opcode,
+                                             uint32_t obj, uint32_t op1, bool op1_is_literal, uint32_t op2)
+{
+	string deref = join("(*", to_enclosed_pointer_expression(obj), ")");
+
+	switch (opcode)
+	{
+	case OpAtomicLoad:
+		emit_op(result_type, result_id, deref, false);
+		return;
+
+	case OpAtomicStore:
+		statement(deref, " = ", to_expression(op1), ";");
+		return;
+
+	default:
+		break;
+	}
+
+	emit_uninitialized_temporary_expression(result_type, result_id);
+	statement(to_expression(result_id), " = ", deref, ";");
+
+	string val = op1_is_literal ? to_string(op1) : to_expression(op1);
+	switch (opcode)
+	{
+	case OpAtomicExchange:
+		statement(deref, " = ", val, ";");
+		break;
+	case OpAtomicCompareExchange:
+		statement("if (", to_expression(result_id), " == ", to_expression(op1), ")");
+		begin_scope();
+		statement(deref, " = ", to_expression(op2), ";");
+		end_scope();
+		break;
+	case OpAtomicIAdd:
+	case OpAtomicIIncrement:
+		statement(deref, " = ", to_expression(result_id), " + ", val, ";");
+		break;
+	case OpAtomicISub:
+	case OpAtomicIDecrement:
+		statement(deref, " = ", to_expression(result_id), " - ", val, ";");
+		break;
+	case OpAtomicAnd:
+		statement(deref, " = ", to_expression(result_id), " & ", val, ";");
+		break;
+	case OpAtomicOr:
+		statement(deref, " = ", to_expression(result_id), " | ", val, ";");
+		break;
+	case OpAtomicXor:
+		statement(deref, " = ", to_expression(result_id), " ^ ", val, ";");
+		break;
+	case OpAtomicSMin:
+	case OpAtomicUMin:
+		statement(deref, " = min(", to_expression(result_id), ", ", val, ");");
+		break;
+	case OpAtomicSMax:
+	case OpAtomicUMax:
+		statement(deref, " = max(", to_expression(result_id), ", ", val, ");");
+		break;
+	default:
+		SPIRV_CROSS_THROW("Cannot emulate this 64-bit atomic operation.");
+	}
 }
 
 // Metal only supports relaxed memory order for now
@@ -19643,7 +19752,9 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
 		type_name = "float";
 		break;
 	case SPIRType::Double:
-		type_name = "double"; // Currently unsupported
+		// MAGE: demote fp64 to fp32 — Metal has no native double support.
+		// Precision loss is accepted; used by idTech for one averaging loop.
+		type_name = "float";
 		break;
 	case SPIRType::BFloat16:
 		if (!msl_options.supports_msl_version(3, 1))
@@ -20957,7 +21068,12 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
 		else if (execution.model == ExecutionModelKernel || execution.model == ExecutionModelGLCompute ||
                  execution.model == ExecutionModelTaskEXT || execution.model == ExecutionModelMeshEXT ||
 		         execution.model == ExecutionModelTessellationControl ||
-		         (execution.model == ExecutionModelVertex && msl_options.vertex_for_tessellation))
+		         (execution.model == ExecutionModelVertex && msl_options.vertex_for_tessellation) ||
+		         // Ray tracing stages are emitted as Metal kernel or visible functions, both of
+		         // which support per-thread subgroup attributes.
+		         execution.model == ExecutionModelRayGenerationKHR || execution.model == ExecutionModelMissKHR ||
+		         execution.model == ExecutionModelClosestHitKHR || execution.model == ExecutionModelAnyHitKHR ||
+		         execution.model == ExecutionModelIntersectionKHR || execution.model == ExecutionModelCallableKHR)
 		{
 			// We are generating a Metal kernel function.
 			if (!msl_options.supports_msl_version(2))
