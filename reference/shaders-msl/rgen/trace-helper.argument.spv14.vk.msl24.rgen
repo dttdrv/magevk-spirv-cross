@@ -186,68 +186,132 @@ void trace(const raytracing::acceleration_structure<raytracing::instancing> scen
         spvRayContext.traceRayTmax = spvTraceRayTMax;
         spvRayContext.incomingRayFlags = spvTraceRayFlags;
         spvRayContext.cullMask = (spvTraceRayCullMask & 255u);
-        intersection_query<instancing, triangle_data> spvRayQuery;
-        const auto spvTraceRayScene = _12;
-        spvRayQuery.reset(::metal::raytracing::ray(spvTraceRayOrigin, spvTraceRayDirection, spvTraceRayTMin, spvTraceRayTMax), spvTraceRayScene, (spvTraceRayCullMask & 255u), spvMakeIntersectionParams((spvTraceRayFlags | spvRayState.pipelineFlags)));
-        while (spvRayQuery.next())
+        bool spvRayHit = false;
+        uint spvRecordIndex = 0;
+        if (((spvTraceRayFlags | spvRayState.pipelineFlags) & 1731u) == 513u)
         {
-            if (spvRayQuery.get_candidate_intersection_type() == intersection_type::triangle)
+            intersector<instancing, triangle_data, world_space_data> spvIntersector;
+            spvIntersector.force_opacity(forced_opacity::opaque);
+            spvIntersector.set_geometry_cull_mode(geometry_cull_mode::bounding_box);
+            if (((spvTraceRayFlags | spvRayState.pipelineFlags) & 4u) != 0)
+                spvIntersector.accept_any_intersection(true);
+            if (((spvTraceRayFlags | spvRayState.pipelineFlags) & 16u) != 0)
+                spvIntersector.set_triangle_cull_mode(triangle_cull_mode::back);
+            if (((spvTraceRayFlags | spvRayState.pipelineFlags) & 32u) != 0)
+                spvIntersector.set_triangle_cull_mode(triangle_cull_mode::front);
+            intersection_result<instancing, triangle_data, world_space_data> spvNativeResult;
+            spvNativeResult = spvIntersector.intersect(::metal::raytracing::ray(spvTraceRayOrigin, spvTraceRayDirection, spvTraceRayTMin, spvTraceRayTMax), _12, (spvTraceRayCullMask & 255u));
+            if (spvNativeResult.type == intersection_type::triangle)
             {
-                spvRayContext.objectRayOrigin = spvRayQuery.get_candidate_ray_origin();
-                spvRayContext.objectRayDirection = spvRayQuery.get_candidate_ray_direction();
-                spvRayContext.rayTmax = spvRayQuery.get_candidate_triangle_distance();
-                spvRayContext.instanceId = spvRayQuery.get_candidate_instance_id();
-                spvRayContext.instanceCustomIndex = reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].x;
-                spvRayContext.objectToWorld = spvRayQuery.get_candidate_object_to_world_transform();
-                spvRayContext.worldToObject = spvRayQuery.get_candidate_world_to_object_transform();
-                *reinterpret_cast<thread float2*>(&spvRayContext.hitAttribute) = spvRayQuery.get_candidate_triangle_barycentric_coord();
-                spvRayContext.hitKind = spvRayQuery.is_candidate_triangle_front_facing() ? 0xFEu : 0xFFu;
-                spvRayContext.geometryIndex = spvRayQuery.get_candidate_geometry_id();
-                spvRayContext.primitiveId = spvRayQuery.get_candidate_primitive_id();
-                uint spvCandidateRecordIndex = spvRayQuery.get_candidate_geometry_id() * (spvTraceRaySBTStride & 15u) + (spvTraceRaySBTOffset & 15u) + reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].y;
-                ulong spvCandidateRecordAddress = spvTraceData.data.hitTableAddress + ulong(spvCandidateRecordIndex) * spvRayState.hitStride;
-                spvRayContext.shaderRecordIndex = spvCandidateRecordIndex;
-                uint spvCandidateAnyHitHandle = spvRayState.hitSize != 0 ? reinterpret_cast<device const uint*>(spvCandidateRecordAddress)[1] : 0;
-                spvRayAction = 0;
-                if (spvCandidateAnyHitHandle != 0)
+                spvRayHit = true;
+                if ((spvTraceRayFlags & 8u) == 0 && spvRayState.hitSize != 0)
                 {
-                    spvRayState.functions[spvCandidateAnyHitHandle](&spvTraceData, spvRayContext, spvRayAction, spvRayState);
+                    spvRayContext.objectRayOrigin = spvNativeResult.world_to_object_transform * float4(spvTraceRayOrigin, 1.0f);
+                    spvRayContext.objectRayDirection = spvNativeResult.world_to_object_transform * float4(spvTraceRayDirection, 0.0f);
+                    spvRayContext.rayTmax = spvNativeResult.distance;
+                    spvRayContext.instanceId = spvNativeResult.instance_id;
+                    spvRayContext.instanceCustomIndex = reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].x;
+                    spvRayContext.objectToWorld = spvNativeResult.object_to_world_transform;
+                    spvRayContext.worldToObject = spvNativeResult.world_to_object_transform;
+                    *reinterpret_cast<thread float2*>(&spvRayContext.hitAttribute) = spvNativeResult.triangle_barycentric_coord;
+                    spvRayContext.hitKind = spvNativeResult.triangle_front_facing ? 0xFEu : 0xFFu;
+                    spvRayContext.geometryIndex = spvNativeResult.geometry_id;
+                    spvRayContext.primitiveId = spvNativeResult.primitive_id;
+                    spvRecordIndex = spvNativeResult.geometry_id * (spvTraceRaySBTStride & 15u) + (spvTraceRaySBTOffset & 15u) + reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].y;
+                    spvRayContext.shaderRecordIndex = spvRecordIndex;
                 }
-                if (spvRayAction != 1)
-                    spvRayQuery.commit_triangle_intersection();
-                if (spvRayAction == 2)
-                    spvRayQuery.abort();
             }
-            else if (spvRayQuery.get_candidate_intersection_type() == intersection_type::bounding_box)
+        }
+        else
+        {
+            intersection_query<instancing, triangle_data> spvRayQuery;
+            const auto spvTraceRayScene = _12;
+            spvRayQuery.reset(::metal::raytracing::ray(spvTraceRayOrigin, spvTraceRayDirection, spvTraceRayTMin, spvTraceRayTMax), spvTraceRayScene, (spvTraceRayCullMask & 255u), spvMakeIntersectionParams((spvTraceRayFlags | spvRayState.pipelineFlags)));
+            while (spvRayQuery.next())
             {
-                if (spvRayState.hitSize != 0)
+                if (spvRayQuery.get_candidate_intersection_type() == intersection_type::triangle)
                 {
                     spvRayContext.objectRayOrigin = spvRayQuery.get_candidate_ray_origin();
                     spvRayContext.objectRayDirection = spvRayQuery.get_candidate_ray_direction();
-                    spvRayContext.rayTmax = spvRayQuery.get_committed_intersection_type() == intersection_type::none ? spvRayContext.traceRayTmax : spvRayQuery.get_committed_distance();
+                    spvRayContext.rayTmax = spvRayQuery.get_candidate_triangle_distance();
                     spvRayContext.instanceId = spvRayQuery.get_candidate_instance_id();
                     spvRayContext.instanceCustomIndex = reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].x;
                     spvRayContext.objectToWorld = spvRayQuery.get_candidate_object_to_world_transform();
                     spvRayContext.worldToObject = spvRayQuery.get_candidate_world_to_object_transform();
+                    *reinterpret_cast<thread float2*>(&spvRayContext.hitAttribute) = spvRayQuery.get_candidate_triangle_barycentric_coord();
+                    spvRayContext.hitKind = spvRayQuery.is_candidate_triangle_front_facing() ? 0xFEu : 0xFFu;
                     spvRayContext.geometryIndex = spvRayQuery.get_candidate_geometry_id();
                     spvRayContext.primitiveId = spvRayQuery.get_candidate_primitive_id();
-                    spvRayContext.reportAccepted = false;
-                    spvRayContext.reportedDistance = spvRayContext.rayTmax;
                     uint spvCandidateRecordIndex = spvRayQuery.get_candidate_geometry_id() * (spvTraceRaySBTStride & 15u) + (spvTraceRaySBTOffset & 15u) + reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].y;
                     ulong spvCandidateRecordAddress = spvTraceData.data.hitTableAddress + ulong(spvCandidateRecordIndex) * spvRayState.hitStride;
                     spvRayContext.shaderRecordIndex = spvCandidateRecordIndex;
-                    uint spvCandidateHandle = reinterpret_cast<device const uint*>(spvCandidateRecordAddress)[2];
-                    spvRayContext.candidateNonOpaque = spvRayQuery.is_candidate_non_opaque_bounding_box();
+                    uint spvCandidateAnyHitHandle = spvRayState.hitSize != 0 ? reinterpret_cast<device const uint*>(spvCandidateRecordAddress)[1] : 0;
                     spvRayAction = 0;
-                    spvRayState.intersections[spvCandidateHandle](&spvTraceData, spvRayContext, spvRayAction, spvRayState);
-                    if (spvRayContext.reportAccepted)
-                        spvRayQuery.commit_bounding_box_intersection(spvRayContext.reportedDistance);
+                    if (spvCandidateAnyHitHandle != 0)
+                    {
+                        spvRayState.functions[spvCandidateAnyHitHandle](&spvTraceData, spvRayContext, spvRayAction, spvRayState);
+                    }
+                    if (spvRayAction != 1)
+                        spvRayQuery.commit_triangle_intersection();
                     if (spvRayAction == 2)
                         spvRayQuery.abort();
                 }
+                else if (spvRayQuery.get_candidate_intersection_type() == intersection_type::bounding_box)
+                {
+                    if (spvRayState.hitSize != 0)
+                    {
+                        spvRayContext.objectRayOrigin = spvRayQuery.get_candidate_ray_origin();
+                        spvRayContext.objectRayDirection = spvRayQuery.get_candidate_ray_direction();
+                        spvRayContext.rayTmax = spvRayQuery.get_committed_intersection_type() == intersection_type::none ? spvRayContext.traceRayTmax : spvRayQuery.get_committed_distance();
+                        spvRayContext.instanceId = spvRayQuery.get_candidate_instance_id();
+                        spvRayContext.instanceCustomIndex = reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].x;
+                        spvRayContext.objectToWorld = spvRayQuery.get_candidate_object_to_world_transform();
+                        spvRayContext.worldToObject = spvRayQuery.get_candidate_world_to_object_transform();
+                        spvRayContext.geometryIndex = spvRayQuery.get_candidate_geometry_id();
+                        spvRayContext.primitiveId = spvRayQuery.get_candidate_primitive_id();
+                        spvRayContext.reportAccepted = false;
+                        spvRayContext.reportedDistance = spvRayContext.rayTmax;
+                        uint spvCandidateRecordIndex = spvRayQuery.get_candidate_geometry_id() * (spvTraceRaySBTStride & 15u) + (spvTraceRaySBTOffset & 15u) + reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].y;
+                        ulong spvCandidateRecordAddress = spvTraceData.data.hitTableAddress + ulong(spvCandidateRecordIndex) * spvRayState.hitStride;
+                        spvRayContext.shaderRecordIndex = spvCandidateRecordIndex;
+                        uint spvCandidateHandle = reinterpret_cast<device const uint*>(spvCandidateRecordAddress)[2];
+                        spvRayContext.candidateNonOpaque = spvRayQuery.is_candidate_non_opaque_bounding_box();
+                        spvRayAction = 0;
+                        spvRayState.intersections[spvCandidateHandle](&spvTraceData, spvRayContext, spvRayAction, spvRayState);
+                        if (spvRayContext.reportAccepted)
+                            spvRayQuery.commit_bounding_box_intersection(spvRayContext.reportedDistance);
+                        if (spvRayAction == 2)
+                            spvRayQuery.abort();
+                    }
+                }
+            }
+            spvRayHit = spvRayQuery.get_committed_intersection_type() != intersection_type::none;
+            if (spvRayHit && ((spvTraceRayFlags & 8u) == 0 && spvRayState.hitSize != 0))
+            {
+                spvRayContext.objectRayOrigin = spvRayQuery.get_committed_ray_origin();
+                spvRayContext.objectRayDirection = spvRayQuery.get_committed_ray_direction();
+                spvRayContext.rayTmax = spvRayQuery.get_committed_distance();
+                spvRayContext.instanceId = spvRayQuery.get_committed_instance_id();
+                spvRayContext.instanceCustomIndex = reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].x;
+                spvRayContext.objectToWorld = spvRayQuery.get_committed_object_to_world_transform();
+                spvRayContext.worldToObject = spvRayQuery.get_committed_world_to_object_transform();
+                if (spvRayQuery.get_committed_intersection_type() == intersection_type::triangle)
+                {
+                    *reinterpret_cast<thread float2*>(&spvRayContext.hitAttribute) = spvRayQuery.get_committed_triangle_barycentric_coord();
+                    spvRayContext.hitKind = spvRayQuery.is_committed_triangle_front_facing() ? 0xFEu : 0xFFu;
+                }
+                else
+                {
+                    spvRayContext.hitAttribute = spvRayContext.reportedHitAttribute;
+                    spvRayContext.hitKind = spvRayContext.reportedHitKind;
+                }
+                spvRayContext.geometryIndex = spvRayQuery.get_committed_geometry_id();
+                spvRayContext.primitiveId = spvRayQuery.get_committed_primitive_id();
+                spvRecordIndex = spvRayQuery.get_committed_geometry_id() * (spvTraceRaySBTStride & 15u) + (spvTraceRaySBTOffset & 15u) + reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].y;
+                spvRayContext.shaderRecordIndex = spvRecordIndex;
             }
         }
-        if (spvRayQuery.get_committed_intersection_type() == intersection_type::none)
+        if (!spvRayHit)
         {
             spvRayContext.rayTmax = spvRayContext.traceRayTmax;
             if (spvRayState.missAddress != 0)
@@ -261,28 +325,7 @@ void trace(const raytracing::acceleration_structure<raytracing::instancing> scen
         }
         else if ((spvTraceRayFlags & 8u) == 0 && spvRayState.hitSize != 0)
         {
-            spvRayContext.objectRayOrigin = spvRayQuery.get_committed_ray_origin();
-            spvRayContext.objectRayDirection = spvRayQuery.get_committed_ray_direction();
-            spvRayContext.rayTmax = spvRayQuery.get_committed_distance();
-            spvRayContext.instanceId = spvRayQuery.get_committed_instance_id();
-            spvRayContext.instanceCustomIndex = reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].x;
-            spvRayContext.objectToWorld = spvRayQuery.get_committed_object_to_world_transform();
-            spvRayContext.worldToObject = spvRayQuery.get_committed_world_to_object_transform();
-            if (spvRayQuery.get_committed_intersection_type() == intersection_type::triangle)
-            {
-                *reinterpret_cast<thread float2*>(&spvRayContext.hitAttribute) = spvRayQuery.get_committed_triangle_barycentric_coord();
-                spvRayContext.hitKind = spvRayQuery.is_committed_triangle_front_facing() ? 0xFEu : 0xFFu;
-            }
-            else
-            {
-                spvRayContext.hitAttribute = spvRayContext.reportedHitAttribute;
-                spvRayContext.hitKind = spvRayContext.reportedHitKind;
-            }
-            spvRayContext.geometryIndex = spvRayQuery.get_committed_geometry_id();
-            spvRayContext.primitiveId = spvRayQuery.get_committed_primitive_id();
-            uint spvRecordIndex = spvRayQuery.get_committed_geometry_id() * (spvTraceRaySBTStride & 15u) + (spvTraceRaySBTOffset & 15u) + reinterpret_cast<device const uint2*>(spvTraceData.data.instanceMetadataAddress)[spvRayContext.instanceId].y;
             ulong spvRecordAddress = spvTraceData.data.hitTableAddress + ulong(spvRecordIndex) * spvRayState.hitStride;
-            spvRayContext.shaderRecordIndex = spvRecordIndex;
             uint spvRecordHandle = *reinterpret_cast<device const uint*>(spvRecordAddress);
             if (spvRecordHandle != 0)
                 spvRayState.functions[spvRecordHandle](&spvTraceData, spvRayContext, spvRayAction, spvRayState);
